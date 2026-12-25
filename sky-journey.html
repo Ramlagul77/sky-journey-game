@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sky Journey</title>
+<meta name="claude:search" content="Sky Journey is a 2D airplane arcade game. The player flies through an animated sky, collects golden stars and dodges birds, balloons and storm clouds across three levels, with keyboard or touch controls.">
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#17365c;--paper:#fffaf0;--gold:#ffc83d;--red:#e4533f}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#7cc6f2;font-family:Fredoka,system-ui,sans-serif;color:var(--ink)}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
+[hidden]{display:none!important}
+#hud{position:fixed;top:0;left:0;right:0;padding:calc(10px + env(safe-area-inset-top,0px)) 10px 0;display:flex;gap:6px;justify-content:space-between;align-items:flex-start;pointer-events:none}
+#stats{background:var(--paper);border-radius:16px;padding:8px 14px;font-weight:600;line-height:1.5}
+.tools{display:flex;gap:6px;pointer-events:auto}
+button{font:600 17px Fredoka,system-ui,sans-serif;color:var(--ink);background:var(--paper);border:0;border-radius:99px;padding:11px 18px;cursor:pointer;box-shadow:0 4px 0 #17365c55}
+button:active{transform:translateY(3px);box-shadow:none}
+button:focus-visible{outline:3px solid var(--red)}
+button.main{background:var(--gold);font-size:22px}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:20px;background:#17365c40;overflow:auto}
+.screen button{min-width:220px}
+h1,h2{color:#fff;text-shadow:0 4px 0 var(--ink);line-height:1}
+h1{font-size:clamp(52px,14vw,110px)}
+h2{font-size:clamp(40px,10vw,64px)}
+p{background:var(--paper);border-radius:14px;padding:9px 16px;max-width:420px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud" hidden>
+  <div id="stats"></div>
+  <div class="tools"><button id="snd2" aria-label="Toggle sound">🔊</button><button id="pauseBtn">Pause</button></div>
+</div>
+<div class="screen" id="menu">
+  <h1>SKY<br>JOURNEY</h1>
+  <p>Collect stars and dodge trouble.<br>Arrow keys or WASD, or drag your finger.</p>
+  <button class="main" id="start">Start Game</button>
+  <button id="snd">Sound: on</button>
+  <p id="best"></p>
+</div>
+<div class="screen" id="paused" hidden>
+  <h2>Paused</h2>
+  <button class="main" id="resume">Resume</button>
+  <button data-a="restart">Restart</button>
+  <button data-a="menu">Main Menu</button>
+</div>
+<div class="screen" id="clear" hidden>
+  <h2 id="clearT"></h2>
+  <p id="clearP"></p>
+  <button class="main" id="next">Next level</button>
+  <button data-a="menu">Main Menu</button>
+</div>
+<div class="screen" id="over" hidden>
+  <h2 id="overT"></h2>
+  <p id="overP"></p>
+  <button class="main" data-a="restart">Play again</button>
+  <button data-a="menu">Main Menu</button>
+</div>
+<script>
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
+const LEVELS=[
+ {name:'Morning Valley',goal:10,speed:210,gap:1.5,sky:['#4fb3ee','#cdeeff'],hill:['#8fb4d6','#5d9c78'],types:['bird','balloon']},
+ {name:'Golden Sunset',goal:15,speed:275,gap:1.15,sky:['#6a5aa8','#ffb36b'],hill:['#9a6f9c','#5b4a72'],types:['bird','balloon','storm']},
+ {name:'Storm Night',goal:20,speed:340,gap:.9,sky:['#101c3f','#4a6490'],hill:['#2f4468','#17263f'],types:['bird','balloon','storm','storm']}];
+let W,H,S,state='menu',level=0,score=0,stars=0,total=0,lives=3,safe=0,t=0,dist=0,obs=[],gold=[],bits=[],oT=0,sT=0,muted=false,best=0,audio;
+const plane={x:120,y:300,vy:0,tilt:0}, keys={};
+try{best=+localStorage.getItem('skyBest')||0}catch(e){}
+
+function resize(){
+  const d=Math.min(devicePixelRatio||1,2);
+  S=Math.min(innerHeight/600,innerWidth/520);
+  W=innerWidth/S; H=innerHeight/S;
+  cv.width=innerWidth*d; cv.height=innerHeight*d;
+  g.setTransform(d*S,0,0,d*S,0,0);
+}
+addEventListener('resize',resize); resize();
+
+function tone(f,end,len,type='sine',delay=0,vol=.12){
+  if(muted||!audio)return;
+  const o=audio.createOscillator(), v=audio.createGain(), at=audio.currentTime+delay;
+  o.type=type; o.frequency.setValueAtTime(f,at);
+  o.frequency.exponentialRampToValueAtTime(end,at+len);
+  v.gain.setValueAtTime(vol,at); v.gain.exponentialRampToValueAtTime(.001,at+len);
+  o.connect(v); v.connect(audio.destination); o.start(at); o.stop(at+len);
+}
+function unlock(){
+  try{audio=audio||new (window.AudioContext||window.webkitAudioContext)(); audio.resume()}catch(e){}
+}
+function toggleSound(){
+  muted=!muted; unlock();
+  $('snd').textContent='Sound: '+(muted?'off':'on');
+  $('snd2').textContent=muted?'🔇':'🔊';
+}
+
+function show(s){
+  state=s;
+  for(const id of ['menu','paused','clear','over']) $(id).hidden=id!==s;
+  $('hud').hidden=s==='menu';
+  $('pauseBtn').hidden=s!=='play';
+  $('best').textContent='High score: '+best;
+}
+function hud(){
+  $('stats').innerHTML=`Level ${level+1}: ${LEVELS[level].name}<br>Score ${score} &nbsp; ⭐ ${stars}/${LEVELS[level].goal}<br>${'❤️'.repeat(lives)||'💔'} &nbsp; Best ${best}`;
+}
+function startLevel(n){
+  level=n; stars=0; lives=3; safe=1.5; obs=[]; gold=[]; bits=[]; oT=1.2; sT=.3;
+  plane.y=H/2; plane.vy=0; drag=null;
+  show('play'); hud();
+}
+function newGame(){score=0; total=0; startLevel(0)}
+function save(){
+  if(score>best){best=score; try{localStorage.setItem('skyBest',best)}catch(e){}}
+}
+function end(won){
+  save(); show('over');
+  $('overT').textContent=won?'Journey complete!':'Game over';
+  $('overP').textContent=`Final score: ${score}. Stars collected: ${total}. High score: ${best}.`;
+  tone(won?520:300,won?1040:80,.8,won?'triangle':'sawtooth');
+}
+function pause(){if(state==='play')show('paused')}
+
+$('start').onclick=()=>{unlock(); newGame()};
+$('resume').onclick=()=>show('play');
+$('pauseBtn').onclick=pause;
+$('next').onclick=()=>startLevel(level+1);
+$('snd').onclick=$('snd2').onclick=toggleSound;
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>{
+  save(); b.dataset.a==='menu'?show('menu'):newGame();
+});
+addEventListener('click',e=>{if(e.target.tagName==='BUTTON')e.target.blur()});
+addEventListener('keydown',e=>{
+  if(e.key.startsWith('Arrow')||e.key===' ')e.preventDefault();
+  keys[e.key.toLowerCase()]=true;
+  const k=e.key.toLowerCase();
+  if((k==='p'||k==='escape')&&!e.repeat) state==='paused'?show('play'):pause();
+  if(k==='m'&&!e.repeat)toggleSound();
+});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=false; pause()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()});
+
+let drag=null;
+cv.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY}; cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=e=>{
+  if(!drag||state!=='play')return;
+  plane.x+=(e.clientX-drag.x)/S*1.3; plane.y+=(e.clientY-drag.y)/S*1.3;
+  plane.tilt=Math.max(-.35,Math.min(.35,(e.clientY-drag.y)*.03));
+  drag={x:e.clientX,y:e.clientY};
+};
+cv.onpointerup=cv.onpointercancel=()=>drag=null;
+
+const rnd=(a,b)=>a+Math.random()*(b-a);
+function burst(x,y,c){for(let i=0;i<14;i++)bits.push({x,y,c,vx:rnd(-160,160),vy:rnd(-160,160),life:.6})}
+
+function update(dt){
+  const L=LEVELS[level];
+  const ax=(keys.arrowright||keys.d?1:0)-(keys.arrowleft||keys.a?1:0);
+  const ay=(keys.arrowdown||keys.s?1:0)-(keys.arrowup||keys.w?1:0);
+  plane.x+=ax*330*dt;
+  plane.vy+=(ay*350-plane.vy)*Math.min(1,dt*10);
+  plane.y+=plane.vy*dt;
+  plane.tilt+=(plane.vy/900-plane.tilt)*Math.min(1,dt*8);
+  plane.x=Math.max(60,Math.min(W-60,plane.x));
+  plane.y=Math.max(130,Math.min(H-40,plane.y));
+  safe-=dt;
+  if((oT-=dt)<0){
+    const type=L.types[Math.random()*L.types.length|0];
+    const y=rnd(130,H-70);
+    obs.push({type,x:W+80,y,base:y,p:rnd(0,6),r:{bird:20,balloon:30,storm:44}[type],v:type==='bird'?1.3:type==='storm'?.85:1});
+    oT=L.gap*rnd(.8,1.2);
+  }
+  if((sT-=dt)<0){gold.push({x:W+30,y:rnd(140,H-60)}); sT=.9}
+  for(const o of obs){
+    o.x-=L.speed*o.v*dt;
+    o.y=o.base+Math.sin(t*2+o.p)*(o.type==='storm'?8:18+level*12);
+    if(safe<0&&Math.hypot(o.x-plane.x,o.y-plane.y)<o.r+22){
+      lives--; safe=1.6; burst(plane.x,plane.y,'#ff6b4a'); tone(200,50,.35,'sawtooth'); hud();
+      if(lives<=0){end(false); return}
+    }
+  }
+  for(const s of gold){
+    s.x-=L.speed*.8*dt;
+    if(Math.hypot(s.x-plane.x,s.y-plane.y)<46){
+      s.got=true; stars++; total++; score+=10*(level+1); save();
+      burst(s.x,s.y,'#ffd23f'); tone(880,1320,.15,'triangle'); hud();
+    }
+  }
+  gold=gold.filter(s=>!s.got&&s.x>-40);
+  obs=obs.filter(o=>o.x>-100);
+  if(stars>=L.goal){
+    score+=lives*50; save(); hud();
+    if(level===2){end(true); return}
+    show('clear');
+    $('clearT').textContent=`Level ${level+1} complete!`;
+    $('clearP').textContent=`Score: ${score}, including a ${lives*50} point life bonus. Next: ${LEVELS[level+1].name}.`;
+    [523,659,784,1047].forEach((f,i)=>tone(f,f,.25,'triangle',i*.12));
+  }
+}
+
+function oval(x,y,rx,ry,c){g.fillStyle=c; g.beginPath(); g.ellipse(x,y,rx,ry,0,0,7); g.fill()}
+function poly(c,p){g.fillStyle=c; g.beginPath(); p.forEach((q,i)=>i?g.lineTo(q[0],q[1]):g.moveTo(q[0],q[1])); g.fill()}
+function cloud(x,y,k,c){oval(x,y,46*k,22*k,c); oval(x-30*k,y+6*k,30*k,17*k,c); oval(x+8*k,y-16*k,28*k,24*k,c); oval(x+36*k,y+6*k,30*k,16*k,c)}
+function bird(x,y,k,p,c){
+  const f=Math.sin(t*10+p)*12*k;
+  g.strokeStyle=c; g.lineWidth=4*k; g.lineCap='round'; g.beginPath();
+  g.moveTo(x-20*k,y-f); g.quadraticCurveTo(x-8*k,y-8*k,x,y);
+  g.quadraticCurveTo(x+8*k,y-8*k,x+20*k,y-f); g.stroke();
+}
+function hills(color,base,amp,step,speed,snow){
+  const off=dist*speed;
+  for(let i=Math.floor(off/step)-1;i*step-off<W+step;i++){
+    const x=i*step-off, h=amp*(.7+.3*Math.sin(i*2.7));
+    poly(color,[[x-step,H],[x,H-base-h],[x+step,H]]);
+    if(snow){const k=28/(h+base); poly('#ffffffcc',[[x-step*k,H-base-h+28],[x,H-base-h],[x+step*k,H-base-h+28]])}
+  }
+}
+
+function draw(){
+  const L=LEVELS[level];
+  const sky=g.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,L.sky[0]); sky.addColorStop(1,L.sky[1]);
+  g.fillStyle=sky; g.fillRect(0,0,W,H);
+  const sx=W*.8, sy=H*(level===1?.45:.2);
+  const glow=g.createRadialGradient(sx,sy,10,sx,sy,170);
+  glow.addColorStop(0,level===2?'#dfe8ffaa':'#fff3b0'); glow.addColorStop(1,'#fff3b000');
+  oval(sx,sy,170,170,glow); oval(sx,sy,38,38,level===2?'#eef2ff':'#fff1a8');
+  for(let i=0;i<6;i++){
+    const x=((i*233-dist*(.12+i%3*.05))%(W+220)+W+220)%(W+220)-110;
+    cloud(x,60+(i*97)%(H*.5),.6+i%3*.25,level===2?'#8ea3c455':'#ffffffaa');
+  }
+  for(let i=0;i<4;i++) bird(W-((dist*.2+i*34)%(W+200))+60,H*.24+(i%2)*18,.45,i,'#17365c99');
+  hills(L.hill[0],70,150,190,.15,true);
+  hills(L.hill[1],15,90,130,.4,false);
+  if(state==='menu'){drawPlane(W*.5+Math.sin(t)*70,H-95+Math.sin(t*2)*8,0); return}
+
+  for(const s of gold){
+    const p=[];
+    for(let i=0;i<10;i++){
+      const r=i%2?8:19, a=i*Math.PI/5-Math.PI/2;
+      p.push([s.x+Math.cos(a)*r*Math.abs(Math.cos(t*3+s.y)*.4+.6),s.y+Math.sin(a)*r]);
+    }
+    oval(s.x,s.y,26,26,'#ffe27a44'); poly('#ffc83d',p);
+  }
+  for(const o of obs){
+    const {x,y}=o;
+    if(o.type==='bird'){oval(x,y,14,9,'#2b2b45'); bird(x,y,1.3,o.p,'#2b2b45'); poly('#ffa62b',[[x-13,y-3],[x-23,y],[x-13,y+3]])}
+    else if(o.type==='balloon'){
+      g.strokeStyle='#553'; g.lineWidth=1.5; g.beginPath(); g.moveTo(x-14,y+22); g.lineTo(x-7,y+46); g.moveTo(x+14,y+22); g.lineTo(x+7,y+46); g.stroke();
+      oval(x,y,28,34,'#e4533f'); oval(x,y,11,34,'#ffd166'); g.fillStyle='#8a5a32'; g.fillRect(x-9,y+44,18,12);
+    } else {
+      cloud(x,y,.95,'#394260');
+      if(Math.sin(t*9+o.p)>.2)poly('#ffe34d',[[x-2,y+10],[x+14,y+10],[x+4,y+25],[x+13,y+25],[x-8,y+48],[x-1,y+30],[x-10,y+30]]);
+    }
+  }
+  if(!(safe>0&&Math.floor(t*12)%2))drawPlane(plane.x,plane.y+Math.sin(t*5)*2,plane.tilt);
+  for(const b of bits){g.globalAlpha=Math.max(0,b.life/.6); oval(b.x,b.y,4,4,b.c)}
+  g.globalAlpha=1;
+}
+
+function drawPlane(x,y,tilt){
+  g.save(); g.translate(x,y); g.rotate(tilt);
+  for(let i=1;i<6;i++)oval(-48-i*15-(t*40)%15,4,7-i,5-i*.7,'#ffffff99');
+  poly('#b8382b',[[-48,-30],[-33,-30],[-16,-4],[-46,-2]]);
+  poly('#c94434',[[-8,-4],[10,-30],[22,-30],[18,-4]]);
+  oval(0,2,50,17,'#fffaf0');
+  poly('#e4533f',[[-46,4],[46,4],[36,13],[-28,14]]);
+  oval(17,-8,14,9,'#2d6fa8'); oval(21,-11,5,3,'#cfefff');
+  poly('#e4533f',[[-10,6],[18,6],[-8,34],[-24,34]]);
+  oval(49,2,6,6,'#17365c');
+  oval(55,2,3,6+Math.abs(Math.sin(t*40))*18,'#17365caa');
+  g.restore();
+}
+
+let last=performance.now();
+function loop(now){
+  const dt=Math.min((now-last)/1000,.033); last=now;
+  if(state==='play'||state==='menu'){t+=dt; dist+=dt*(state==='play'?LEVELS[level].speed:90)}
+  if(state==='play'){
+    update(dt);
+    for(const b of bits){b.x+=b.vx*dt; b.y+=b.vy*dt; b.life-=dt}
+    bits=bits.filter(b=>b.life>0);
+  }
+  draw(); requestAnimationFrame(loop);
+}
+show('menu'); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
